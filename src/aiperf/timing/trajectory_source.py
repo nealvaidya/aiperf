@@ -158,6 +158,29 @@ class _BranchRuntime:
     spawning_turn_index: int | None
 
 
+@dataclass(frozen=True)
+class _SteadyStateTimeline:
+    """One root trace's replay timeline for ``--trajectory-start-mode steady-state``.
+
+    Turn ``k`` occupies ``gaps_ms[k]`` (its idle gap, capped at the trace idle cap;
+    0 for turn 0 and for timestamp-less traces) followed by ``gens_ms[k]`` (its
+    estimated generation time). ``ts_ms`` is the recorded timestamp of every
+    turn, or None for a timestamp-less trace.
+    """
+
+    ts_ms: tuple[float, ...] | None
+    gaps_ms: np.ndarray
+    gens_ms: np.ndarray
+    total_ms: float
+    estimated_turns: int
+
+
+def _seed_for_steady_state_lane(base_seed: int, lane_index: int) -> int:
+    """Per-lane RNG seed for the steady-state draw (trace AND instant)."""
+    h = hashlib.sha256(f"{base_seed}:steady-state:{lane_index}".encode()).digest()
+    return int.from_bytes(h[:8], "big")
+
+
 def _seed_for_trace(base_seed: int, trace_id: str) -> int:
     """Derive a per-trace RNG seed by hashing trace_id with the base seed.
 
@@ -223,7 +246,9 @@ def validate_dataset_wrap_policy(
 class TrajectorySource(ConversationSource):
     """ConversationSource that samples a fixed set of trajectories with a randomized
     per-trajectory start position drawn from [start_min_ratio, start_max_ratio] of
-    each trace's total turn count.
+    each trace's total turn count (``start_mode="ratio"``), or from the replay's
+    long-run state (``start_mode="steady-state"``: length-biased trace, uniform
+    instant over its replay duration).
 
     Constructed once at TimingManager level (not per-phase) so trajectory
     state survives the WARMUP -> PROFILING boundary.
@@ -238,6 +263,10 @@ class TrajectorySource(ConversationSource):
         random_seed: int,
         start_min_ratio: float = 0.25,
         start_max_ratio: float = 0.75,
+        start_mode: str = "ratio",
+        start_itl_ms: float | None = None,
+        start_ttft_ms: float | None = None,
+        trace_idle_gap_cap_seconds: float | None = None,
         allow_dataset_wrap: bool = False,
         expected_num_sessions: int | None = None,
         total_expected_requests: int | None = None,
@@ -259,9 +288,23 @@ class TrajectorySource(ConversationSource):
                 f"start_max_ratio ({start_max_ratio})."
             )
 
+        if start_mode not in ("ratio", "steady-state"):
+            raise ValueError(
+                f"start_mode must be 'ratio' or 'steady-state', got {start_mode!r}."
+            )
+
         self._random_seed = random_seed
         self._start_min_ratio = start_min_ratio
         self._start_max_ratio = start_max_ratio
+        self._start_mode = start_mode
+        self._start_itl_ms = start_itl_ms
+        self._start_ttft_ms = start_ttft_ms
+        self._trace_idle_gap_cap_ms = (
+            None
+            if trace_idle_gap_cap_seconds is None
+            else float(trace_idle_gap_cap_seconds) * 1000.0
+        )
+        self._cache_bust_enabled = cache_bust_enabled
         pool_size = sum(
             1
             for conv in dataset_metadata.conversations
@@ -390,6 +433,14 @@ class TrajectorySource(ConversationSource):
                 f"({pct:>3.0f}%)  trace_id={trajectory.conversation_id}"
             )
 
+        cfg_desc = (
+            "mode=steady-state"
+            if self._start_mode == "steady-state"
+            else (
+                f"range cfg=[{self._start_min_ratio:.2f}, "
+                f"{self._start_max_ratio:.2f}]"
+            )
+        )
         if pcts:
             pcts_sorted = sorted(pcts)
             mid = len(pcts_sorted) // 2
@@ -398,17 +449,13 @@ class TrajectorySource(ConversationSource):
             else:
                 median = pcts_sorted[mid]
             obs_line = (
-                f"  range cfg=[{self._start_min_ratio:.2f}, "
-                f"{self._start_max_ratio:.2f}]  observed "
+                f"  {cfg_desc}  observed "
                 f"{'sample' if has_snapshots else 'turn'} pct: "
                 f"min={min(pcts):>3.0f}% median={median:>3.0f}% "
                 f"max={max(pcts):>3.0f}%"
             )
         else:
-            obs_line = (
-                f"  range cfg=[{self._start_min_ratio:.2f}, "
-                f"{self._start_max_ratio:.2f}]  (no trajectories built)"
-            )
+            obs_line = f"  {cfg_desc}  (no trajectories built)"
 
         _logger.info(
             "TrajectorySource: built %d trajectories from %d traces",
@@ -463,6 +510,8 @@ class TrajectorySource(ConversationSource):
         spin; it yields fewer than ``concurrency`` lanes only when the pool has
         too few spawnable traces.
         """
+        if self._start_mode == "steady-state":
+            return self._build_steady_state_trajectories()
         trajectories: list[Trajectory] = []
         attempts = 0
         max_attempts = self._target_size + 2 * max(self._pool_size, 1)
@@ -476,6 +525,233 @@ class TrajectorySource(ConversationSource):
             if trajectory is not None:
                 trajectories.append(trajectory)
         return trajectories
+
+    # ------------------------------------------------------------------
+    # --trajectory-start-mode steady-state
+    # ------------------------------------------------------------------
+    def _build_steady_state_trajectories(self) -> list[Trajectory]:
+        """One trajectory per lane, drawn from the long-run state of the replay.
+
+        A closed-loop lane that replays traces back to back (each recycle a
+        fresh session at turn 0) is a renewal process. At a random moment of a
+        long-running benchmark the session a lane is in is not a uniformly
+        drawn trace: a trace holds its lane for its whole replay duration, so it
+        is found in progress with probability proportional to that duration
+        (length-biased sampling), and the moment falls uniformly within it.
+        Starting every lane that way puts the run in its long-run mix from the
+        first request. The ``ratio`` start instead begins with a mostly-short
+        mix that relaxes over several of the longest sessions' durations.
+
+        Replay duration of a trace: the sum over its root turns of
+        min(recorded idle gap, trace idle cap) plus the turn's generation time,
+        estimated as ``ttft + max_tokens x itl`` when
+        ``--trajectory-start-itl-ms`` is set, else the recorded api_time.
+        Subagent streams alive at the drawn instant are reconstructed by the
+        usual snapshot; the duration is the root's.
+        """
+        timelines: dict[str, _SteadyStateTimeline] = {}
+        for conv in self.dataset_metadata.conversations:
+            if getattr(conv, "is_root", True) is False:
+                continue
+            timeline = self._steady_state_timeline(conv.conversation_id)
+            if timeline is not None and timeline.total_ms > 0:
+                timelines[conv.conversation_id] = timeline
+        if not timelines:
+            raise EmptyTracePoolError(
+                "--trajectory-start-mode steady-state: no trace has per-turn timing "
+                "(timestamps / api_time, or max_tokens with "
+                "--trajectory-start-itl-ms)."
+            )
+        ids = sorted(timelines)
+        totals = np.array([timelines[cid].total_ms for cid in ids], dtype=float)
+        weights = totals / totals.sum()
+
+        trajectories: list[Trajectory] = []
+        kinds = {"idle_gap": 0, "in_request": 0, "fresh_session": 0}
+        drawn_ms: list[float] = []
+        for lane in range(self._target_size):
+            rng = np.random.default_rng(
+                _seed_for_steady_state_lane(self._random_seed, lane)
+            )
+            for _attempt in range(64):
+                root_id = ids[int(rng.choice(len(ids), p=weights))]
+                result = self._steady_state_trajectory(root_id, timelines[root_id], rng)
+                if result is None:
+                    continue
+                trajectory, kind = result
+                trajectories.append(trajectory)
+                kinds[kind] += 1
+                drawn_ms.append(timelines[root_id].total_ms)
+                break
+            else:
+                _logger.warning(
+                    "steady-state start: lane %d found no spawnable start in 64 draws",
+                    lane,
+                )
+
+        total_turns = sum(len(t.gens_ms) for t in timelines.values())
+        estimated = sum(t.estimated_turns for t in timelines.values())
+        if self._start_itl_ms is not None:
+            generation = (
+                f"ttft {self._start_ttft_ms or 0.0:.0f} ms + max_tokens x "
+                f"{self._start_itl_ms:g} ms for {estimated}/{total_turns} turns"
+            )
+            if estimated < total_turns:
+                _logger.warning(
+                    "steady-state start: %d of %d turns have no max_tokens in the "
+                    "dataset metadata (a cache built before manifest v30?); they use "
+                    "the recorded api_time instead.",
+                    total_turns - estimated,
+                    total_turns,
+                )
+        else:
+            generation = "recorded api_time"
+        shared = len(trajectories) - len({t.conversation_id for t in trajectories})
+        _logger.info(
+            "TrajectorySource steady-state start: generation time = %s; idle gaps "
+            "capped at %s; replay duration over %d traces: mean %.1f min, "
+            "length-biased mean %.1f min; drawn lanes' traces: mean %.1f min; "
+            "lanes starting in an idle gap %d, inside a request %d, in a fresh "
+            "session %d; %d lanes share a trace with another lane",
+            generation,
+            "none"
+            if self._trace_idle_gap_cap_ms is None
+            else f"{self._trace_idle_gap_cap_ms / 1000.0:g} s",
+            len(ids),
+            totals.mean() / 60000.0,
+            float(np.sum(weights * totals)) / 60000.0,
+            (float(np.mean(drawn_ms)) if drawn_ms else 0.0) / 60000.0,
+            kinds["idle_gap"],
+            kinds["in_request"],
+            kinds["fresh_session"],
+            shared,
+        )
+        if shared and not self._cache_bust_enabled:
+            _logger.warning(
+                "steady-state start: %d lanes replay a trace another lane also "
+                "replays and cache bust is off, so their identical prefixes can hit "
+                "each other's cache. Consider --cache-bust.",
+                shared,
+            )
+        return trajectories
+
+    def _steady_state_timeline(self, root_id: str) -> _SteadyStateTimeline | None:
+        """Replay timeline (idle gaps + generation times) of one root trace."""
+        meta = self._metadata_lookup.get(root_id)
+        if meta is None or not meta.turns:
+            return None
+        turns = meta.turns
+        n = len(turns)
+        ts = [_as_timestamp_ms(getattr(turn, "timestamp_ms", None)) for turn in turns]
+        timestamped = all(t is not None for t in ts)
+        gaps = np.zeros(n, dtype=float)
+        gens = np.zeros(n, dtype=float)
+        estimated = 0
+        for k, turn in enumerate(turns):
+            if not getattr(turn, "no_request", False):
+                max_tokens = getattr(turn, "max_tokens", None)
+                api_ms = _as_timestamp_ms(getattr(turn, "api_time_ms", None))
+                if self._start_itl_ms is not None and max_tokens is not None:
+                    gens[k] = (self._start_ttft_ms or 0.0) + float(
+                        max_tokens
+                    ) * self._start_itl_ms
+                    estimated += 1
+                elif api_ms is not None:
+                    gens[k] = max(0.0, api_ms)
+                elif timestamped and k + 1 < n:
+                    gens[k] = max(
+                        0.0, ts[k + 1] - ts[k] - _recorded_idle_gap_ms(turns, ts, k + 1)
+                    )
+            if timestamped and k > 0:
+                gap = _recorded_idle_gap_ms(turns, ts, k)
+                if self._trace_idle_gap_cap_ms is not None:
+                    gap = min(gap, self._trace_idle_gap_cap_ms)
+                gaps[k] = gap
+        return _SteadyStateTimeline(
+            ts_ms=tuple(ts) if timestamped else None,
+            gaps_ms=gaps,
+            gens_ms=gens,
+            total_ms=float(gaps.sum() + gens.sum()),
+            estimated_turns=estimated,
+        )
+
+    def _steady_state_trajectory(
+        self, root_id: str, timeline: _SteadyStateTimeline, rng: np.random.Generator
+    ) -> tuple[Trajectory, str] | None:
+        """Draw a uniform instant of ``root_id``'s replay and snapshot it there.
+
+        Returns the trajectory and where the instant fell: ``idle_gap`` (the next
+        turn fires after the rest of the gap), ``in_request`` (that turn is the
+        snapshot primer; the next fires after the rest of it plus the next gap)
+        or ``fresh_session`` (inside the final turn: the lane is about to
+        recycle, so it starts a sampler-drawn trace at turn 0 after the rest of
+        that turn). None when the draw is not spawnable (the caller redraws).
+        """
+        cycle = timeline.gaps_ms + timeline.gens_ms
+        ends = np.cumsum(cycle)
+        n = len(cycle)
+        u = float(rng.uniform(0.0, timeline.total_ms))
+        k = min(int(np.searchsorted(ends, u, side="right")), n - 1)
+        pos = u - float(ends[k] - cycle[k])
+        meta = self._metadata_lookup[root_id]
+
+        if timeline.ts_ms is None:
+            # Timestamp-less replay: no idle gaps, the turn in progress is k. The
+            # legacy split primes turn k and profiles from k + 1, so k must leave
+            # a profile turn; a draw inside the final turn is redrawn (it has no
+            # legacy form), as are unsendable turns.
+            if k > n - 2:
+                return None
+            if not (
+                self._trajectory_start_is_sendable(meta, k)
+                and self._trajectory_start_is_sendable(meta, k + 1)
+            ):
+                return None
+            return Trajectory(conversation_id=root_id, start_turn_index=k), "in_request"
+
+        ts = timeline.ts_ms
+        eps_ms = 1e-3
+        if pos < timeline.gaps_ms[k]:
+            residual_ms = float(timeline.gaps_ms[k] - pos)
+            t_star_ms = min(ts[k], max(ts[k] - residual_ms, ts[k - 1] + eps_ms))
+            kind = "idle_gap"
+        elif k + 1 < n:
+            residual_ms = float(
+                timeline.gens_ms[k] - (pos - timeline.gaps_ms[k]) + timeline.gaps_ms[k + 1]
+            )
+            t_star_ms = min(ts[k + 1], max(ts[k + 1] - residual_ms, ts[k] + eps_ms))
+            kind = "in_request"
+        else:
+            residual_ms = float(timeline.gens_ms[k] - (pos - timeline.gaps_ms[k]))
+            try:
+                fresh_id = self._dataset_sampler.next_conversation_id()
+            except StopIteration:
+                return None
+            fresh_meta = self._metadata_lookup.get(fresh_id)
+            first_ts = (
+                _turn_timestamp_ms(fresh_meta, 0) if fresh_meta is not None else None
+            )
+            if first_ts is None:
+                return None
+            root_id, t_star_ms, kind = fresh_id, first_ts - residual_ms, "fresh_session"
+
+        snapshot = self._snapshot_for(root_id, t_star_ms)
+        if snapshot is None:
+            return None
+        self._warn_if_live_delta_snapshot_needs_prior_responses(root_id, snapshot)
+        root_state = next(
+            (state for state in snapshot.states if state.conversation_id == root_id),
+            None,
+        )
+        start_turn_index = root_state.next_turn_index if root_state is not None else 0
+        return (
+            Trajectory(
+                conversation_id=root_id,
+                start_turn_index=start_turn_index,
+                snapshot=snapshot,
+            ),
+            kind,
+        )
 
     def _build_trajectory_for_lane(self, cid: str, lane: int) -> Trajectory | None:
         """Build one lane's trajectory for trace ``cid``, or None if unspawnable.
@@ -912,6 +1188,19 @@ def _as_timestamp_ms(value: object) -> float | None:
         # fall back to the timestamp-less split).
         return v if math.isfinite(v) else None
     return None
+
+
+def _recorded_idle_gap_ms(turns, ts: list[float], k: int) -> float:
+    """Recorded end-to-start idle time before turn ``k`` (k >= 1), as replayed.
+
+    The turn's ``delay_ms`` when the loader provides it (weka: end-to-start since
+    manifest v26), else its start minus the previous turn's recorded end.
+    """
+    delay = _as_timestamp_ms(getattr(turns[k], "delay_ms", None))
+    if delay is not None:
+        return max(0.0, delay)
+    prev_api = _as_timestamp_ms(getattr(turns[k - 1], "api_time_ms", None)) or 0.0
+    return max(0.0, ts[k] - ts[k - 1] - max(0.0, prev_api))
 
 
 def _turn_timestamp_ms(meta, turn_index: int) -> float | None:

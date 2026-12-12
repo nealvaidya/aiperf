@@ -143,6 +143,30 @@ class TimingConfig(AIPerfBaseModel):
         "per-trajectory start position, as a fraction of the trace's total "
         "turn count. Effective per-trace ceiling is min(int(max_ratio * n), n - 2).",
     )
+    trajectory_start_mode: str = Field(
+        default="ratio",
+        description="AGENTIC_REPLAY: 'ratio' (start uniform in [min_ratio, "
+        "max_ratio] of a sampler-chosen trace) or 'steady-state' (length-biased "
+        "trace, uniform instant over its replay duration).",
+    )
+    trajectory_start_itl_ms: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="AGENTIC_REPLAY steady-state start: per-output-token time (ms) "
+        "for the generation-time estimate; None uses recorded api_time.",
+    )
+    trajectory_start_ttft_ms: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="AGENTIC_REPLAY steady-state start: TTFT (ms) added per turn to "
+        "the generation-time estimate.",
+    )
+    trace_idle_gap_cap_seconds: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="The dataset's per-trace idle cap; the steady-state start caps "
+        "each recorded idle gap at it when computing replay durations.",
+    )
     allow_dataset_wrap: bool = Field(
         default=False,
         description="Allow AGENTIC_REPLAY to reuse distinct eligible traces "
@@ -210,6 +234,12 @@ class TimingConfig(AIPerfBaseModel):
         concurrency = getattr(first_profiling, "concurrency", None)
         trajectory_min = getattr(first_profiling, "trajectory_start_min_ratio", 0.25)
         trajectory_max = getattr(first_profiling, "trajectory_start_max_ratio", 0.75)
+        trajectory_mode = getattr(first_profiling, "trajectory_start_mode", "ratio")
+        trajectory_itl_ms = getattr(first_profiling, "trajectory_start_itl_ms", None)
+        trajectory_ttft_ms = getattr(first_profiling, "trajectory_start_ttft_ms", None)
+        trace_idle_gap_cap_seconds = getattr(
+            cfg.get_default_dataset(), "trace_idle_gap_cap_seconds", None
+        )
         synthesis = getattr(cfg.get_default_dataset(), "synthesis", None)
         allow_dataset_wrap = bool(
             getattr(synthesis, "allow_dataset_wrap", False) if synthesis else False
@@ -225,6 +255,10 @@ class TimingConfig(AIPerfBaseModel):
             random_seed=run.random_seed,
             trajectory_start_min_ratio=trajectory_min,
             trajectory_start_max_ratio=trajectory_max,
+            trajectory_start_mode=trajectory_mode,
+            trajectory_start_itl_ms=trajectory_itl_ms,
+            trajectory_start_ttft_ms=trajectory_ttft_ms,
+            trace_idle_gap_cap_seconds=trace_idle_gap_cap_seconds,
             allow_dataset_wrap=allow_dataset_wrap,
             cache_bust_enabled=cache_bust_enabled,
         )

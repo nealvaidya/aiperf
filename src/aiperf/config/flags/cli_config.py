@@ -2589,6 +2589,57 @@ class CLIConfig(BaseConfig):
         ),
     ] = 0.75
 
+    trajectory_start_mode: Annotated[
+        Literal["ratio", "steady-state"],
+        Field(
+            description="AGENTIC_REPLAY only: how each concurrency lane picks its starting "
+            "trajectory and start position. ratio (default): the dataset sampler picks "
+            "the trace and the start is uniform in [--trajectory-start-min-ratio, "
+            "--trajectory-start-max-ratio] of it. steady-state: the state a "
+            "long-running closed-loop service is in at a random moment. Each lane's "
+            "trace is drawn with probability proportional to its replay duration "
+            "(idle gaps capped at --trace-idle-gap-cap-seconds, plus each turn's "
+            "estimated generation time) and its start instant is uniform over that "
+            "duration, so long sessions get the share of lanes they hold in a "
+            "long-running service instead of their share of traces, and the run "
+            "starts without the cold-start (renewal) transient. The min/max ratios "
+            "are ignored. Recycled sessions still start at turn 0.",
+        ),
+        CLIParameter(
+            name=("--trajectory-start-mode",),
+            group=Groups.LOAD_GENERATOR,
+        ),
+    ] = "ratio"
+
+    trajectory_start_itl_ms: Annotated[
+        float | None,
+        Field(
+            gt=0.0,
+            description="AGENTIC_REPLAY steady-state start only: per-output-token time (ms) of "
+            "the server under test. Each turn's generation time is estimated as "
+            "--trajectory-start-ttft-ms + max_tokens x this value. Unset: the "
+            "turn's recorded api_time (the capture's server speed).",
+        ),
+        CLIParameter(
+            name=("--trajectory-start-itl-ms",),
+            group=Groups.LOAD_GENERATOR,
+        ),
+    ] = None
+
+    trajectory_start_ttft_ms: Annotated[
+        float | None,
+        Field(
+            ge=0.0,
+            description="AGENTIC_REPLAY steady-state start only: time to first token (ms) of the "
+            "server under test, added to each turn's generation-time estimate when "
+            "--trajectory-start-itl-ms is set. Default 0.",
+        ),
+        CLIParameter(
+            name=("--trajectory-start-ttft-ms",),
+            group=Groups.LOAD_GENERATOR,
+        ),
+    ] = None
+
     burst_phase_starts: Annotated[
         bool,
         Field(

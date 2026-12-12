@@ -183,6 +183,15 @@ class TurnMetadata(AIPerfBaseModel):
             "without per-request timing."
         ),
     )
+    max_tokens: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "The turn's max_tokens (its output length for trace replays that pin "
+            "it). AGENTIC_REPLAY --trajectory-start-mode steady-state uses it to "
+            "estimate the turn's generation time on the server under test."
+        ),
+    )
     source_trace_id: str | None = Field(
         default=None,
         description=(
@@ -485,6 +494,7 @@ class Turn(AIPerfBaseModel):
             timestamp_ms=self.timestamp,
             delay_ms=self.delay,
             api_time_ms=self.api_time_ms,
+            max_tokens=self.max_tokens,
             source_trace_id=self.source_trace_id,
             source_outer_idx=self.source_outer_idx,
             source_inner_idx=self.source_inner_idx,
